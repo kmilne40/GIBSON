@@ -56,3 +56,4 @@ def run_ispf(conn, username, get_jobs=None, term_size: Optional[Tuple[int, int]]
                 current = new_panel; page = 0
 
     IspfApp(state, userid, runner).run(driver, send, sdsf_loop)
+# @iplxec
