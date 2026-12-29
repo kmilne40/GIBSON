@@ -3,18 +3,28 @@ services:
     build: .
     container_name: gibson-mainframe
     restart: unless-stopped
+    # Host side of each mapping is a GIBSON_HOST_PORT_* var with the same
+    # default as before, so an untouched setup behaves exactly as it did.
+    # These are distinct from the GIBSON_*_PORT vars below, which set the
+    # port the container listens on *internally* -- change those together
+    # with the container (right-hand) side here, same as always. The host
+    # (left-hand) side is instead meant to be resolved automatically:
+    # `./docker-ctl.sh start` (or `check-ports`) checks these against what's
+    # actually free on the host first and writes any conflict's resolution
+    # into .env, so a colliding default here doesn't have to be hand-edited.
+    # See scripts/check_ports.sh.
     ports:
-      - "8088:80"        # Welcome site  (host 8088 avoids needing root for port 80)
-      - "2022:2022"      # USS shell
-      - "2023:2023"      # TSO / VTAM telnet
-      - "3270:3270"      # TN3270 dedicated listener
-      - "2111:2111"      # FTP
-      - "8023:8023"      # Browser terminal
-      - "8080:8080"      # CBSA / DVCA REST API
-      - "8443:8443"      # Dashboard (HTTPS)
-      - "9080:9080"      # FIBS Bank web
-      - "50000:50000"    # DB2 DAS
-      - "50001:50001"    # DB2 WebSocket
+      - "${GIBSON_HOST_PORT_WELCOME:-8088}:80"      # Welcome site  (host 8088 avoids needing root for port 80)
+      - "${GIBSON_HOST_PORT_USS:-2022}:2022"        # USS shell
+      - "${GIBSON_HOST_PORT_TSO:-2023}:2023"        # TSO / VTAM telnet
+      - "${GIBSON_HOST_PORT_TN3270:-3270}:3270"     # TN3270 dedicated listener
+      - "${GIBSON_HOST_PORT_FTP:-2111}:2111"        # FTP
+      - "${GIBSON_HOST_PORT_WEBTERM:-8023}:8023"    # Browser terminal
+      - "${GIBSON_HOST_PORT_CBSA:-8080}:8080"       # CBSA / DVCA REST API
+      - "${GIBSON_HOST_PORT_DASHBOARD:-8443}:8443"  # Dashboard (HTTPS)
+      - "${GIBSON_HOST_PORT_FIBS:-9080}:9080"       # FIBS Bank web
+      - "${GIBSON_HOST_PORT_DB2DAS:-50000}:50000"   # DB2 DAS
+      - "${GIBSON_HOST_PORT_DB2WS:-50001}:50001"    # DB2 WebSocket
     networks:
       - gibson-net
 
