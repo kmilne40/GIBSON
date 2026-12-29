@@ -1,5 +1,37 @@
 # Changelog
 
+## docker-startup-port-conflict-check-v1
+
+- `docker-ctl.sh start`/`restart` now check all 11 published host ports
+  before calling `docker compose up`, instead of letting a collision
+  surface as a raw "address already in use" with no indication of which
+  port it was or what to do about it. `--auto-port` resolves every
+  conflict with the next free port automatically; without it, a
+  conflict on a terminal prompts for confirmation of the suggested port,
+  and non-interactively it exits with guidance instead of guessing.
+  New `check-ports` action runs the same check without starting
+  anything.
+- Host ports in `docker-compose.yml` are now `${GIBSON_HOST_PORT_*:-default}`
+  with the same defaults as before, so an untouched setup behaves
+  identically. Any resolved conflict is written to `.env` (new keys
+  only, nothing else in that file is touched) -- never to
+  `docker-compose.override.yml`, which keeps applying on top untouched
+  either way, since the two are independent, stacking Compose layers.
+- What's actually published is read back from `docker compose config
+  --format json` (Compose's own fully-merged view), not re-implemented
+  by hand, and re-checked after every write: if an `override.yml`'s
+  `ports: !override` (recommended by that file's own header comment, to
+  avoid a merge keeping both the old and new entries and still
+  colliding) is pinning a port, this says so plainly instead of
+  claiming a fix that wouldn't actually take effect. Also announces the
+  final resolved URL/port for all 11 services once `start`/`restart`
+  succeeds, so there's one place that shows where everything landed
+  instead of having to go hunting through `docker compose ps`.
+- Pattern mirrors DVCA's own `start.sh`/`dvca-common.sh` (`--auto-port`,
+  the interactive-vs-non-interactive split, `next_free_port`), adapted
+  for one Compose service with several ports instead of one `docker run`
+  with a handful of flags.
+
 ## gibson-mainframe-login-blank-screen-and-startup-fixes-v1
 
 - Fixed the VTAM "Logon Type:" login field wrapping around the entire 3270
