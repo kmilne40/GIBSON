@@ -9,13 +9,16 @@ import socketserver
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 import ipaddress
 
 from gibson.core.state import GibsonState
 from gibson.core.issues import is_expected_disconnect
 from gibson.core.security_mode import is_secure_mode, is_noracf_mode
 from gibson.net.tls import wrap_server_socket
+from gibson.docs_library import DocsLibrary, SNARKDOWN_JS, SNIPPET_CLOSE, SNIPPET_OPEN, build_library
 
 
 def _is_port_listening(port: int) -> bool:
@@ -225,6 +228,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 
 class _DashboardHandler(BaseHTTPRequestHandler):
     state: GibsonState
+    docs_library: DocsLibrary
     username = "admin"
     password = "gibsonadmin!"
 
@@ -298,6 +302,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/state"):
             self._json(self._snapshot())
+            return
+        if self.path.startswith("/api/docs/search"):
+            query = parse_qs(urlparse(self.path).query).get("q", [""])[0]
+            self._json({"results": self.docs_library.search(query)})
+            return
+        if self.path.startswith("/docs"):
+            self._docs_html()
             return
         self._html()
 
@@ -390,6 +401,162 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             "system_box": system_box,
         }
 
+    def _snippet_html(self, snippet: str) -> str:
+        return html.escape(snippet).replace(SNIPPET_OPEN, "<mark>").replace(SNIPPET_CLOSE, "</mark>")
+
+    def _send_docs_page(self, content: str, title: str, status: int = 200) -> None:
+        html_doc = f"""<!doctype html>
+<html><head><meta charset='utf-8'>
+<title>{html.escape(title)} - Gibson Docs</title>
+<style>
+:root {{ --green:#00ff66; --amber:#ffd84d; --bg:#020402; --panel:#071407; --line:#0b5; }}
+* {{ box-sizing:border-box; }} body {{ margin:0; background:var(--bg); color:var(--green); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+header {{ padding:14px 18px; border-bottom:1px solid var(--line); background:#030903; display:flex; justify-content:space-between; align-items:center; }}
+h1 {{ margin:0; font-size:20px; letter-spacing:1px; }} .sub {{ color:#9f9; font-size:12px; }}
+main {{ max-width:1000px; margin:0 auto; padding:12px; }}
+.panel {{ border:1px solid var(--line); background:var(--panel); padding:12px; margin-bottom:12px; box-shadow:0 0 12px rgba(0,255,100,.08); }}
+.panel h2 {{ margin:0 0 8px 0; color:#bfffcf; font-size:16px; }}
+a {{ color:var(--amber); }}
+input[type=search] {{ width:100%; padding:8px 10px; background:#031003; border:1px solid #064; color:var(--green); font-family:inherit; font-size:14px; }}
+ul.doc-list {{ list-style:none; margin:0; padding:0; }}
+ul.doc-list li {{ padding:6px 0; border-bottom:1px solid #063; }}
+ul.doc-list li:last-child {{ border-bottom:none; }}
+mark {{ background:transparent; color:var(--amber); font-weight:bold; }}
+#doc-content {{ line-height:1.5; }}
+#doc-content pre {{ background:#031003; border:1px solid #064; padding:8px; overflow:auto; }}
+#doc-content code {{ background:#031003; padding:1px 4px; }}
+#doc-content table {{ border-collapse:collapse; width:100%; }}
+#doc-content th, #doc-content td {{ border:1px solid #064; padding:5px 6px; text-align:left; }}
+</style></head><body>
+<header><div><h1>Gibson Documentation Library</h1><div class='sub'>{len(self.docs_library.categories())} categories, searchable</div></div><div class='sub'><a href='/'>&larr; Back to dashboard</a></div></header>
+<main>{content}</main>
+</body></html>"""
+        data = html_doc.encode("utf-8", errors="ignore")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if hasattr(self, "_send_fingerprint_headers"):
+            self._send_fingerprint_headers()
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def _docs_html(self) -> None:
+        params = parse_qs(urlparse(self.path).query)
+        doc_path = (params.get("path") or [""])[0]
+        query = (params.get("q") or [""])[0]
+        library = self.docs_library
+
+        if doc_path:
+            doc = library.get(doc_path)
+            if doc is None:
+                body = f"<p>Document not found: {html.escape(doc_path)}</p><p><a href='/docs'>&larr; Back to library</a></p>"
+                self._send_docs_page(body, title="Not found", status=404)
+                return
+            body_json = json.dumps(doc["body"]).replace("</", "<\\/")
+            content = f"""
+            <p><a href='/docs'>&larr; Back to library</a> &nbsp; <span class='sub'>{html.escape(doc['category'])}</span></p>
+            <div class='panel'><h2>{html.escape(doc['title'])}</h2><div id='doc-content'>Rendering&hellip;</div></div>
+            <script>{SNARKDOWN_JS}</script>
+            <script>
+            // snarkdown doesn't understand GFM tables (common in this repo's
+            // docs) -- it would otherwise pass the raw "| a | b |" lines
+            // through as plain text. This turns a table block into real
+            // <table> HTML first; snarkdown leaves embedded raw HTML alone
+            // and keeps rendering everything else as usual.
+            function gfmTablesToHtml(md) {{
+              const lines = md.split('\\n');
+              const out = [];
+              let i = 0;
+              const rowRe = /^\\s*\\|(.+)\\|\\s*$/;
+              const sepRe = /^\\s*\\|?(\\s*:?-{{2,}}:?\\s*\\|)+\\s*:?-{{2,}}:?\\s*\\|?\\s*$/;
+              function splitRow(line) {{
+                return line.replace(/^\\s*\\|/, '').replace(/\\|\\s*$/, '').split('|').map(c => c.trim());
+              }}
+              while (i < lines.length) {{
+                const header = lines[i];
+                const sep = lines[i + 1];
+                if (header !== undefined && sep !== undefined && rowRe.test(header) && sepRe.test(sep)) {{
+                  const headCells = splitRow(header);
+                  let j = i + 2;
+                  const bodyRows = [];
+                  while (j < lines.length && rowRe.test(lines[j])) {{ bodyRows.push(splitRow(lines[j])); j++; }}
+                  let tableHtml = '<table><thead><tr>' + headCells.map(c => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>';
+                  bodyRows.forEach(r => {{ tableHtml += '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>'; }});
+                  tableHtml += '</tbody></table>';
+                  out.push(tableHtml);
+                  i = j;
+                }} else {{
+                  out.push(header);
+                  i++;
+                }}
+              }}
+              return out.join('\\n');
+            }}
+            document.getElementById('doc-content').innerHTML = snarkdown(gfmTablesToHtml({body_json}));
+            </script>
+            """
+            self._send_docs_page(content, title=doc["title"])
+            return
+
+        if query:
+            results = library.search(query)
+            rows = "".join(
+                f"<li><a href='/docs?path={html.escape(r['path'])}'>{html.escape(r['title'])}</a> "
+                f"<span class='sub'>{html.escape(r['category'])}</span>"
+                f"<div class='sub'>{self._snippet_html(r['snippet'])}</div></li>"
+                for r in results
+            ) or "<li>No matches.</li>"
+            listing = f"<div class='panel'><h2>Search results for &ldquo;{html.escape(query)}&rdquo;</h2><ul class='doc-list'>{rows}</ul></div>"
+        else:
+            panels = []
+            for cat, docs in library.categories().items():
+                items = "".join(
+                    f"<li><a href='/docs?path={html.escape(d['path'])}'>{html.escape(d['title'])}</a></li>"
+                    for d in docs
+                )
+                panels.append(f"<div class='panel'><h2>{html.escape(cat)}</h2><ul class='doc-list'>{items}</ul></div>")
+            listing = "".join(panels)
+
+        content = f"""
+        <div class='panel'>
+          <form method='get' action='/docs'>
+            <input type='search' id='docSearch' name='q' value='{html.escape(query)}' placeholder='Search the docs...' autocomplete='off'>
+          </form>
+          <ul class='doc-list' id='liveResults'></ul>
+        </div>
+        <div id='staticListing'>{listing}</div>
+        <script>
+        (function() {{
+          const input = document.getElementById('docSearch');
+          const live = document.getElementById('liveResults');
+          const staticListing = document.getElementById('staticListing');
+          function esc(s) {{ return String(s ?? '').replace(/[&<>"']/g, ch => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[ch])); }}
+          function markify(s) {{ return esc(s).replace(/\\ue000/g, '<mark>').replace(/\\ue001/g, '</mark>'); }}
+          let timer = null;
+          input.addEventListener('input', () => {{
+            clearTimeout(timer);
+            const q = input.value.trim();
+            if (!q) {{ live.innerHTML = ''; staticListing.style.display = ''; return; }}
+            staticListing.style.display = 'none';
+            timer = setTimeout(async () => {{
+              try {{
+                const res = await fetch('/api/docs/search?q=' + encodeURIComponent(q));
+                const data = await res.json();
+                live.innerHTML = (data.results || []).map(r =>
+                  '<li><a href="/docs?path=' + encodeURIComponent(r.path) + '">' + esc(r.title) + '</a> ' +
+                  '<span class="sub">' + esc(r.category) + '</span><div class="sub">' + markify(r.snippet) + '</div></li>'
+                ).join('') || '<li>No matches.</li>';
+              }} catch (e) {{}}
+            }}, 150);
+          }});
+        }})();
+        </script>
+        """
+        self._send_docs_page(content, title="Documentation Library")
+
     def _html(self) -> None:
         snap = self._snapshot()
         sessions_html = []
@@ -463,7 +630,7 @@ pre {{ white-space:pre-wrap; }} a {{ color:var(--amber); }}
 @keyframes flash {{ 0%,100%{{transform:scale(1); box-shadow:0 0 12px rgba(255,56,56,.55)}} 50%{{transform:scale(1.01); box-shadow:0 0 22px rgba(255,56,56,.95)}} }}
 </style></head><body>
 <div id='alertOverlay' class='alert-overlay'></div>
-<header><div><h1>I3M Gibson Mainframe Operations Dashboard</h1><div class='sub'>Live sessions, commands, JES activity and service status</div></div><div class='sub'>Generated <span id='generated'>{html.escape(snap['generated'])}</span></div></header>
+<header><div><h1>I3M Gibson Mainframe Operations Dashboard</h1><div class='sub'>Live sessions, commands, JES activity and service status</div></div><div class='sub'><a href='/docs' style='color:var(--amber)'>Docs Library</a> &nbsp;|&nbsp; Generated <span id='generated'>{html.escape(snap['generated'])}</span></div></header>
 <div class='grid'><main>
 <div class='stats'><div class='stat'>Active users<br><b>{snap['active_count']}</b></div><div class='stat'>Known RACF users<br><b>{snap['users_total']}</b></div><div class='stat'>JES jobs shown<br><b>{len(snap['jobs'])}</b></div></div>
 <div class='panel'><h2>Active / Recent Users</h2>{''.join(sessions_html) or '<p>No users have connected yet.</p>'}</div>
@@ -557,6 +724,11 @@ setInterval(pollAlerts, 3000);
 
 def serve_dashboard(state: GibsonState) -> ThreadedHTTPServer:
     _DashboardHandler.state = state
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        _DashboardHandler.docs_library = build_library(repo_root)
+    except Exception:
+        _DashboardHandler.docs_library = DocsLibrary([])
     import os
     _DashboardHandler.username = os.getenv("GIBSON_DASHBOARD_USER", "admin")
     _DashboardHandler.password = os.getenv("GIBSON_DASHBOARD_PASSWORD", "gibsonadmin!")
