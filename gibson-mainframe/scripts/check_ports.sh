@@ -65,7 +65,9 @@ MODE="${1:-check}"
 # .env, or a full override.yml replacement), so it's what this script
 # keys everything off. scheme is only for the announce display
 # (http/https get a clickable URL, tcp is a bare host:port for a
-# 3270/FTP/raw-protocol client).
+# 3270/FTP/raw-protocol client). https-if-secure is for the one service
+# (the dashboard) whose actual scheme depends on GIBSON_SECURITY_MODE at
+# runtime, not on which port it's published on.
 PORT_SPECS=(
     "80:GIBSON_HOST_PORT_WELCOME:Welcome site:http"
     "2022:GIBSON_HOST_PORT_USS:USS shell:tcp"
@@ -74,7 +76,7 @@ PORT_SPECS=(
     "2111:GIBSON_HOST_PORT_FTP:FTP:tcp"
     "8023:GIBSON_HOST_PORT_WEBTERM:Browser terminal:http"
     "8080:GIBSON_HOST_PORT_CBSA:CBSA / DVCA REST API:http"
-    "8443:GIBSON_HOST_PORT_DASHBOARD:Dashboard:https"
+    "8443:GIBSON_HOST_PORT_DASHBOARD:Dashboard:https-if-secure"
     "9080:GIBSON_HOST_PORT_FIBS:FIBS Bank web:http"
     "50000:GIBSON_HOST_PORT_DB2DAS:DB2 DAS:tcp"
     "50001:GIBSON_HOST_PORT_DB2WS:DB2 WebSocket:ws"
@@ -122,6 +124,24 @@ for p in d.get("services", {}).get("gibson", {}).get("ports", []):
 ' 2>/dev/null
 }
 
+# The dashboard only actually serves HTTPS when GIBSON_SECURITY_MODE is
+# "secure" -- otherwise (the "vuln" default, and "noracf") it's plain
+# HTTP on the same port. Read straight from Compose's resolved
+# environment rather than guessing from docker-compose.yml's own
+# default, so this still gets it right if that default ever changes or
+# gets overridden.
+security_mode() {
+    docker compose config --format json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+env = d.get("services", {}).get("gibson", {}).get("environment", {})
+print(str(env.get("GIBSON_SECURITY_MODE", "vuln")).strip().lower() or "vuln")
+' 2>/dev/null
+}
+
 declare -A published
 while read -r t p; do published["$t"]="$p"; done < <(resolved_ports)
 
@@ -136,6 +156,7 @@ if [ "$MODE" = "announce" ]; then
         IFS=: read -r _ _ label _ <<<"$spec"
         [ "${#label}" -gt "$width" ] && width="${#label}"
     done
+    [ "$(security_mode)" = "secure" ] && dashboard_scheme="https" || dashboard_scheme="http"
     echo ""
     echo "Gibson is up. Services:"
     for spec in "${PORT_SPECS[@]}"; do
@@ -144,6 +165,7 @@ if [ "$MODE" = "announce" ]; then
         case "$scheme" in
             http) where="http://localhost:$port" ;;
             https) where="https://localhost:$port" ;;
+            https-if-secure) where="$dashboard_scheme://localhost:$port" ;;
             ws) where="ws://localhost:$port" ;;
             *) where="localhost:$port" ;;
         esac
