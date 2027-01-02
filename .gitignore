@@ -5,3 +5,5 @@ gibson-mainframe/.pytest_cache/
 gibson-mainframe/.gibson-pids/
 *.zip
 *.tar.gz
+*.docx
+
